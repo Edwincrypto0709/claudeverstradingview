@@ -1,0 +1,144 @@
+//@version=5
+// =====================================================================
+//  FVG Reversal Strategy [Kasper]
+//  ---------------------------------------------------------------
+//  Setup "Fair Value Gap" — retournement de tendance dans le FVG.
+//
+//  REGLES ENCODEES :
+//   1. FVG = 3 bougies d'impulsion (A=1ere, B=milieu, C=3eme).
+//        - Bullish : high(A) < low(C)  -> gap [high(A) ; low(C)]
+//        - Bearish : low(A)  > high(C) -> gap [high(C) ; low(A)]
+//   2. Le prix doit RETRACER au minimum jusqu'au niveau de la 1ere
+//      bougie de l'impulsion (remplissage complet du gap).
+//   3. Il faut un RETOURNEMENT DE TENDANCE *dans* le FVG (bougie de
+//      rejet) pour declencher l'entree. Sans inversion => pas d'entree.
+//   4. FENETRE DE VALIDITE : l'entree doit se faire dans les 3 bougies
+//      qui suivent la creation du FVG. Sinon le FVG est invalide.
+//   5. EXCEPTION : on ignore les FVG crees par un gap overnight /
+//      d'ouverture de session (cotation non continue).
+//   6. STOP LOSS :
+//        - Bearish (SHORT) -> sommet (high) de la 1ere bougie.
+//        - Bullish (LONG)  -> plus bas (low) de la 1ere bougie.
+//   7. TAKE PROFIT : 1.5x le risque (configurable).
+//
+//  NOTE : le declencheur "inversion sur une UT plus petite" reste
+//  discretionnaire ; ici l'inversion est detectee par une bougie de
+//  rejet sur l'UT du graphique (clean, sans repaint).
+//  Conseil d'usage : Daily sur cryptos, dans des tendances fortes.
+// =====================================================================
+
+strategy("FVG Reversal Strategy [Kasper]", overlay=true,
+     initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity, default_qty_value=10,
+     commission_type=strategy.commission.percent, commission_value=0.04,
+     pyramiding=0, max_boxes_count=200, max_labels_count=200,
+     calc_on_every_tick=false)
+
+// ===================== INPUTS =====================
+grpFVG   = "FVG"
+rr        = input.float(1.5,  "Take Profit (x risque)", minval=0.1, step=0.1, group=grpFVG)
+maxValid  = input.int(3,      "Fenetre de validite (bougies)", minval=1, maxval=10, group=grpFVG)
+fullFill  = input.bool(true,  "Retrace complet jusqu'a la 1ere bougie", group=grpFVG)
+skipGaps  = input.bool(true,  "Ignorer les gaps overnight/session", group=grpFVG)
+allowLong = input.bool(true,  "Autoriser LONG (FVG bullish)", group=grpFVG)
+allowShort= input.bool(true,  "Autoriser SHORT (FVG bearish)", group=grpFVG)
+showBoxes = input.bool(true,  "Dessiner les boites FVG", group="Affichage")
+
+// ============== DETECTION GAP OVERNIGHT ==============
+// Espacement normal d'une bougie (ms) deduit de l'UT du graphique.
+tfMs   = timeframe.in_seconds() * 1000
+barGap = na(time[1]) ? 0 : time - time[1]
+// Bougie precedee d'un trou anormal => rupture de session.
+isGapBar = skipGaps and tfMs > 0 and barGap > tfMs * 1.5
+noGap3 = not isGapBar and not isGapBar[1] and not isGapBar[2]
+
+// ============== DETECTION FVG (A=bar[2], B=bar[1], C=bar[0]) ==============
+// Bullish : high(A) < low(C)
+bullFVG = (high[2] < low) and noGap3 and allowLong
+// Bearish : low(A) > high(C)
+bearFVG = (low[2] > high) and noGap3 and allowShort
+
+// ============== ETAT FVG BULLISH (-> LONG) ==============
+var float blTop  = na   // haut du gap  = low(C)
+var float blBot  = na   // bas du gap   = high(A)
+var float blSL   = na   // SL           = low(A)
+var int   blBar  = na   // bar_index de creation (C)
+var bool  blRetr = false
+
+if bullFVG
+    blTop  := low
+    blBot  := high[2]
+    blSL   := low[2]
+    blBar  := bar_index
+    blRetr := false
+
+// Expiration de la fenetre de validite
+if not na(blBar) and (bar_index - blBar) > maxValid
+    blBar  := na
+    blRetr := false
+
+// Retrace : le prix atteint la 1ere bougie (remplissage complet du gap)
+blLevel = fullFill ? blBot : blTop
+if not na(blBar) and low <= blLevel
+    blRetr := true
+
+// Declencheur : bougie de rejet haussiere DANS le FVG
+blEntry = not na(blBar) and blRetr and (bar_index - blBar) <= maxValid and close > open and close > blBot
+
+// ============== ETAT FVG BEARISH (-> SHORT) ==============
+var float brTop  = na   // haut du gap = low(A)
+var float brBot  = na   // bas du gap  = high(C)
+var float brSL   = na   // SL          = high(A)
+var int   brBar  = na
+var bool  brRetr = false
+
+if bearFVG
+    brTop  := low[2]
+    brBot  := high
+    brSL   := high[2]
+    brBar  := bar_index
+    brRetr := false
+
+if not na(brBar) and (bar_index - brBar) > maxValid
+    brBar  := na
+    brRetr := false
+
+brLevel = fullFill ? brTop : brBot
+if not na(brBar) and high >= brLevel
+    brRetr := true
+
+brEntry = not na(brBar) and brRetr and (bar_index - brBar) <= maxValid and close < open and close < brTop
+
+// ============== EXECUTION ==============
+if blEntry and strategy.position_size == 0
+    risk = close - blSL
+    if risk > 0
+        tp = close + rr * risk
+        strategy.entry("Long", strategy.long)
+        strategy.exit("Sortie L", "Long", stop=blSL, limit=tp)
+    blBar  := na
+    blRetr := false
+
+if brEntry and strategy.position_size == 0
+    risk = brSL - close
+    if risk > 0
+        tp = close - rr * risk
+        strategy.entry("Short", strategy.short)
+        strategy.exit("Sortie S", "Short", stop=brSL, limit=tp)
+    brBar  := na
+    brRetr := false
+
+// ============== VISUEL ==============
+if showBoxes and bullFVG
+    box.new(bar_index[2], low, bar_index, high[2],
+         border_color=color.new(color.teal, 30),
+         bgcolor=color.new(color.teal, 85))
+if showBoxes and bearFVG
+    box.new(bar_index[2], low[2], bar_index, high,
+         border_color=color.new(color.red, 30),
+         bgcolor=color.new(color.red, 85))
+
+plotshape(blEntry and strategy.position_size == 0, title="Long", style=shape.triangleup,
+     location=location.belowbar, color=color.lime, size=size.small, text="LONG")
+plotshape(brEntry and strategy.position_size == 0, title="Short", style=shape.triangledown,
+     location=location.abovebar, color=color.red, size=size.small, text="SHORT")
